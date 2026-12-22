@@ -102,6 +102,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var toggleItem = NSMenuItem()
     private var stopRequested = false
 
+    /// The llama.cpp logo, tinted by macOS to match the menu bar.
+    private let icon: NSImage? = {
+        let image = Bundle.main.url(forResource: "llama", withExtension: "svg")
+            .flatMap { NSImage(contentsOf: $0) }
+        image?.size = NSSize(width: 16, height: 16)
+        image?.isTemplate = true
+        image?.accessibilityDescription = "llama"
+        return image
+    }()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         createConfigIfMissing()
 
@@ -140,10 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusLine.title = running ? "llama is running\(port)" : "llama is stopped"
         toggleItem.title = running ? "Stop" : "Start"
 
-        let symbol = running ? "bolt.circle.fill" : "bolt.slash.circle"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: statusLine.title)
-        image?.isTemplate = true
-        item.button?.image = image
+        item.button?.image = icon
+        item.button?.appearsDisabled = !running
         item.button?.toolTip = statusLine.title
     }
 

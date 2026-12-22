@@ -8,7 +8,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 swiftc -O -swift-version 6 Sources/main.swift -o "$app/Contents/MacOS/LlamaLaunch"
 cp Info.plist "$app/Contents/Info.plist"
-cp server.ini.example "$app/Contents/Resources/server.ini.example"
+cp server.ini.example Resources/llama.svg "$app/Contents/Resources/"
 codesign --force --sign - "$app"
 echo "built $app"
 

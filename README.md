@@ -2,7 +2,7 @@
 
 A small macOS menu bar app that starts and stops [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` and shows whether it is running.
 
-- Filled bolt: running. Slashed bolt: stopped.
+- Menu bar icon at full strength: running. Dimmed: stopped.
 - Menu: Start / Stop, Edit Server Settings, Edit Model Presets, Open Log, Quit.
 - Quitting the app leaves the server running.
 - It detects any `llama-server` process, however it was started, and Stop stops all of them.
@@ -46,6 +46,10 @@ The server log is at `~/Library/Logs/llama-server.log` and is overwritten on eac
 ```sh
 ./test.sh
 ```
+
+## Icon
+
+The menu bar icon is the llama.cpp logo from [llama.app](https://llama.app/). It belongs to the llama.cpp project; this app is not affiliated with it.
 
 ## Uninstall
 
