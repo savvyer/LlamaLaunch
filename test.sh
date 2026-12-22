@@ -6,10 +6,10 @@ cd "$(dirname "$0")"
 ./build.sh >/dev/null
 
 tmp=$(mktemp -d)
-trap 'pkill -x llama-fake 2>/dev/null || true; rm -rf "$tmp"' EXIT
+trap 'pkill -f "$tmp/llama-fake" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 printf 'import Foundation\nsleep(60)\n' >"$tmp/fake.swift"
 swiftc "$tmp/fake.swift" -o "$tmp/llama-fake"
-printf '# comment\nbinary = %s\nport = 1234\nmodels-preset = ~/x.ini\nspec-default\n' \
+printf '# comment\nbinary = %s\nport = 1234\nmodels-preset = ~/x.ini\nurl = http://x//y/\n=\nempty =\nspec-default\n' \
   "$tmp/llama-fake" >"$tmp/server.ini"
 
 export LLAMALAUNCH_CONFIG="$tmp/server.ini" LLAMALAUNCH_LOG="$tmp/server.log"
@@ -20,7 +20,7 @@ check() {
 }
 
 check command "$("$bin" --print-command | tr '\n' ' ')" \
-  "$tmp/llama-fake --port 1234 --models-preset $HOME/x.ini --spec-default "
+  "$tmp/llama-fake --port 1234 --models-preset $HOME/x.ini --url http://x//y/ --spec-default "
 check "stopped at first" "$("$bin" --status)" stopped
 "$bin" --start
 sleep 1
@@ -28,3 +28,14 @@ check "running after start" "$("$bin" --status)" running
 "$bin" --stop
 sleep 1
 check "stopped after stop" "$("$bin" --status)" stopped
+
+# A name full of regex characters, and a server that dies at once.
+printf 'binary = /usr/bin/false\n' >"$tmp/server.ini"
+check "failed start is reported" "$("$bin" --start 2>/dev/null && echo 0 || echo $?)" 1
+cp "$tmp/llama-fake" "$tmp/llama-fake++"
+printf 'binary = %s\n' "$tmp/llama-fake++" >"$tmp/server.ini"
+"$bin" --start
+check "odd name runs" "$("$bin" --status)" running
+"$bin" --stop
+sleep 1
+check "odd name stops" "$("$bin" --status)" stopped

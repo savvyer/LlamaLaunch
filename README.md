@@ -29,7 +29,7 @@ Both files live in `~/.config/llama/`:
 | File | What it holds |
 |---|---|
 | `server.ini` | `llama-server` options. Created from [server.ini.example](server.ini.example) on first run. |
-| `models.user.ini` | Your model presets. You write this one. |
+| `models.user.ini` | Your model presets. Created empty on first run; you fill it in. |
 
 In `server.ini`, `key = value` becomes `--key value` and a key on its own becomes `--key`. `binary` sets the server program. Restart the server to apply changes; the app does not need rebuilding.
 
@@ -49,7 +49,7 @@ The server log is at `~/Library/Logs/llama-server.log` and is overwritten on eac
 
 ## Icon
 
-The menu bar icon is the llama.cpp logo from [llama.app](https://llama.app/). It belongs to the llama.cpp project; this app is not affiliated with it.
+The menu bar and app icons use the llama.cpp logo from [llama.app](https://llama.app/). The logo belongs to the llama.cpp project; this app is not affiliated with it.
 
 ## Uninstall
 
