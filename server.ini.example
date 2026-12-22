@@ -1,0 +1,14 @@
+# llama-server options used by LlamaLaunch.
+# "key = value" becomes "--key value"; a key on its own becomes "--key".
+# Paths may start with ~/. Changes apply the next time you start the server.
+# Per-model settings belong in models.user.ini, next to this file.
+
+binary = /opt/homebrew/bin/llama-server
+
+models-preset = ~/.config/llama/models.user.ini
+port = 9931
+models-max = 1
+models-memory-margin = 1024
+fit-target = 1024
+sleep-idle-seconds = 900
+spec-default
