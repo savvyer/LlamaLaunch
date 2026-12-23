@@ -246,7 +246,7 @@ struct ModelList: Decodable {
         data.compactMap { model in
             let name = URL(fileURLWithPath: model.id).lastPathComponent
             let state: String? = switch model.state {
-            case "loaded": "loaded"
+            case "loaded": "" // the name alone, to keep the line short
             case "loading": "loading…"
             case "sleeping": "asleep, wakes on request"
             case "downloading": "downloading…"
@@ -254,7 +254,9 @@ struct ModelList: Decodable {
             }
             // A single model server gives no status, and cannot unload.
             let canUnload = model.status?.value == "loaded"
-            return state.map { Line(text: "\(name): \($0)", unloadID: canUnload ? model.id : nil) }
+            return state.map {
+                Line(text: $0.isEmpty ? name : "\(name): \($0)", unloadID: canUnload ? model.id : nil)
+            }
         }
     }
 
