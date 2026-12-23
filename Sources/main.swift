@@ -15,6 +15,8 @@ let logURL = fileURL("Library/Logs/llama-server.log", override: "LLAMALAUNCH_LOG
 struct ServerConfig {
     var binary = "/opt/homebrew/bin/llama-server"
     var arguments: [String] = []
+    /// Variables set for the server on top of the app's own.
+    var environment: [String: String] = [:]
 
     var port: String? { value(of: "port") }
     var presetsURL: URL {
@@ -32,7 +34,8 @@ struct ServerConfig {
         return arguments[index + 1]
     }
 
-    /// `key = value` becomes `--key value`, a bare `key` becomes `--key`.
+    /// `key = value` becomes `--key value`, a bare `key` becomes `--key`,
+    /// and `env.NAME = value` sets an environment variable.
     static func load() throws -> ServerConfig {
         var config = ServerConfig()
         let text = try String(contentsOf: configURL, encoding: .utf8)
@@ -53,6 +56,10 @@ struct ServerConfig {
 
             if key == "binary" {
                 if let value { config.binary = value }
+                continue
+            }
+            if key.hasPrefix("env.") {
+                if let value { config.environment[String(key.dropFirst(4))] = value }
                 continue
             }
             config.arguments.append("--" + key)
@@ -117,6 +124,8 @@ func startServer(_ config: ServerConfig,
     let process = Process()
     process.executableURL = URL(fileURLWithPath: config.binary)
     process.arguments = config.arguments
+    process.environment = ProcessInfo.processInfo.environment
+        .merging(config.environment) { _, fromFile in fromFile }
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = log
     process.standardError = log

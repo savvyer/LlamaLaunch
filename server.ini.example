@@ -1,5 +1,6 @@
 # llama-server options used by LlamaLaunch.
 # "key = value" becomes "--key value"; a key on its own becomes "--key".
+# "env.NAME = value" sets an environment variable for the server.
 # Paths may start with ~/. Changes apply the next time you start the server.
 # Per-model settings belong in models.user.ini, next to this file.
 
@@ -12,3 +13,8 @@ models-memory-margin = 1024
 fit-target = 1024
 sleep-idle-seconds = 900
 spec-default
+
+# Besides your presets, llama-server lists every model in the Hugging Face cache,
+# with default settings. To list only presets, point it at an empty folder.
+# Presets must then name their files with "model = /full/path".
+# env.LLAMA_CACHE = ~/.cache/llama-presets-only

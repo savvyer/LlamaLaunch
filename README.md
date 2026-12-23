@@ -31,7 +31,15 @@ Both files live in `~/.config/llama/`:
 | `server.ini` | `llama-server` options. Created from [server.ini.example](server.ini.example) on first run. |
 | `models.user.ini` | Your model presets. Created empty on first run; you fill it in. |
 
-In `server.ini`, `key = value` becomes `--key value` and a key on its own becomes `--key`. `binary` sets the server program. Restart the server to apply changes; the app does not need rebuilding.
+In `server.ini`, `key = value` becomes `--key value` and a key on its own becomes `--key`. `env.NAME = value` sets an environment variable and `binary` sets the server program. Restart the server to apply changes; the app does not need rebuilding.
+
+`llama-server` also lists every model in the Hugging Face cache, with default settings. To list only your presets, add this line, and give each preset its files as full paths:
+
+```ini
+env.LLAMA_CACHE = ~/.cache/llama-presets-only
+```
+
+Anything the server downloads itself then goes into that folder and is listed.
 
 The server log is at `~/Library/Logs/llama-server.log` and is overwritten on each start.
 

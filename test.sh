@@ -7,9 +7,14 @@ cd "$(dirname "$0")"
 
 tmp=$(mktemp -d)
 trap 'pkill -f "$tmp/llama-fake" 2>/dev/null || true; rm -rf "$tmp"' EXIT
-printf 'import Foundation\nsleep(60)\n' >"$tmp/fake.swift"
+cat >"$tmp/fake.swift" <<'SWIFT'
+import Foundation
+print(ProcessInfo.processInfo.environment["FAKE_DIR"] ?? "unset")
+fflush(stdout)
+sleep(60)
+SWIFT
 swiftc "$tmp/fake.swift" -o "$tmp/llama-fake"
-printf '# comment\nbinary = %s\nport = 1234\nmodels-preset = ~/x.ini\nurl = http://x//y/\n=\nempty =\nspec-default\n' \
+printf '# comment\nbinary = %s\nport = 1234\nmodels-preset = ~/x.ini\nurl = http://x//y/\n=\nempty =\nenv.FAKE_DIR = ~/d\nspec-default\n' \
   "$tmp/llama-fake" >"$tmp/server.ini"
 
 export LLAMALAUNCH_CONFIG="$tmp/server.ini" LLAMALAUNCH_LOG="$tmp/server.log"
@@ -25,6 +30,7 @@ check "stopped at first" "$("$bin" --status)" stopped
 "$bin" --start
 sleep 1
 check "running after start" "$("$bin" --status)" running
+check "environment variable" "$(cat "$tmp/server.log")" "$HOME/d"
 "$bin" --stop
 sleep 1
 check "stopped after stop" "$("$bin" --status)" stopped
