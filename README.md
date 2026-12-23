@@ -4,7 +4,7 @@ A small macOS menu bar app that runs [llama.cpp](https://github.com/ggml-org/lla
 
 - Opening the app starts the server; quitting it stops the server.
 - Menu bar icon at full strength: a model is loaded. Dimmed: none is, or it is still loading or asleep.
-- Menu: the server's state, the model and its state, Port, API Key, Allow Local Network Access, Edit Server Settings, Edit Model Presets, Open Log, Quit.
+- Menu: the server's state, the model and its state, Unload Model when one is loaded, Port, API Key, Allow Local Network Access, Edit Server Settings, Edit Model Presets, Open Log, Quit.
 - Changing the port, key or network access saves it to `server.ini` and restarts the server, which unloads the model. With network access on and no API key, anyone on your network can use the server.
 - Only one copy of the app can run, so there is only one server.
 - A server left on the configured port, after the app crashed for example, is replaced at launch.

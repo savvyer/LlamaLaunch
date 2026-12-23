@@ -235,17 +235,26 @@ struct ModelList: Decodable {
     }
     var data: [Model]
 
-    /// One line for each model that is in use, or that failed to load.
-    var lines: [String] {
+    /// A line of text for a model that is in use or failed to load.
+    struct Line: Equatable {
+        var text: String
+        /// The model to offer unloading, when it is loaded and the server can unload it.
+        var unloadID: String?
+    }
+
+    var lines: [Line] {
         data.compactMap { model in
             let name = URL(fileURLWithPath: model.id).lastPathComponent
-            switch model.state {
-            case "loaded": return "\(name): loaded"
-            case "loading": return "\(name): loading…"
-            case "sleeping": return "\(name): asleep, wakes on request"
-            case "downloading": return "\(name): downloading…"
-            default: return model.status?.failed == true ? "\(name): failed to load" : nil
+            let state: String? = switch model.state {
+            case "loaded": "loaded"
+            case "loading": "loading…"
+            case "sleeping": "asleep, wakes on request"
+            case "downloading": "downloading…"
+            default: model.status?.failed == true ? "failed to load" : nil
             }
+            // A single model server gives no status, and cannot unload.
+            let canUnload = model.status?.value == "loaded"
+            return state.map { Line(text: "\(name): \($0)", unloadID: canUnload ? model.id : nil) }
         }
     }
 
@@ -256,8 +265,9 @@ struct ModelList: Decodable {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private lazy var statusLine = text("")
     private let menu = NSMenu()
+    private var modelLines: [ModelList.Line] = []
     private var modelItems: [NSMenuItem] = []
     private var config = ServerConfig()
     private var server: Process?
@@ -374,6 +384,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         networkItem.state = saved.isOnNetwork ? .on : .off
     }
 
+    /// A menu line that is only there to be read.
+    private func text(_ title: String) -> NSMenuItem {
+        let menuItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        // Said outright: an item added while the menu is open looks clickable until then.
+        menuItem.isEnabled = false
+        return menuItem
+    }
+
     private func entry(_ title: String, _ action: Selector) -> NSMenuItem {
         let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: "")
         menuItem.target = self
@@ -398,12 +416,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func fetch<Reply: Decodable>(_ type: Reply.Type, _ url: URL) async -> Reply? {
+        let reply = try? await URLSession.shared.data(for: request(url))
+        return reply.flatMap { try? JSONDecoder().decode(type, from: $0.0) }
+    }
+
+    private func request(_ url: URL) -> URLRequest {
         var request = URLRequest(url: url, timeoutInterval: 2)
         if let key = config.apiKey {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
-        let reply = try? await URLSession.shared.data(for: request)
-        return reply.flatMap { try? JSONDecoder().decode(type, from: $0.0) }
+        return request
+    }
+
+    @objc private func unloadModel(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let url = config.modelsURL else { return }
+        var unload = request(url.appendingPathComponent("unload"))
+        unload.httpMethod = "POST"
+        unload.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        unload.httpBody = try? JSONEncoder().encode(["model": id])
+        Task {
+            let reply = try? await URLSession.shared.data(for: unload)
+            if (reply?.1 as? HTTPURLResponse)?.statusCode != 200 {
+                alertFromTask("Could not unload the model", "See Open Log for details.")
+            }
+            refresh()
+        }
     }
 
     /// Updates the menu and icon. No list means the server is stopped or not answering yet.
@@ -416,17 +453,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             : "llama is running at \(address)"
 
         var lines = list?.lines ?? []
-        if list != nil && lines.isEmpty { lines = ["No model loaded"] }
-        if lines != modelItems.map(\.title) {
+        if list != nil && lines.isEmpty { lines = [.init(text: "No model loaded")] }
+        if lines != modelLines {
+            modelLines = lines
             modelItems.forEach(menu.removeItem)
-            modelItems = lines.map { NSMenuItem(title: $0, action: nil, keyEquivalent: "") }
-            for (offset, line) in modelItems.enumerated() {
-                menu.insertItem(line, at: 1 + offset)
+            modelItems = lines.flatMap { line in
+                guard let id = line.unloadID else { return [text(line.text)] }
+                let unload = entry("Unload Model", #selector(unloadModel))
+                unload.representedObject = id
+                return [text(line.text), unload]
+            }
+            for (offset, menuItem) in modelItems.enumerated() {
+                menu.insertItem(menuItem, at: 1 + offset)
             }
         }
 
         item.button?.appearsDisabled = list?.isLoaded != true
-        item.button?.toolTip = ([statusLine.title] + lines).joined(separator: "\n")
+        item.button?.toolTip = ([statusLine.title] + lines.map(\.text)).joined(separator: "\n")
     }
 
     /// Saves a setting and restarts the server so that it applies.
@@ -493,12 +536,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
         // A server we stopped on purpose is no longer `server`.
         if failed && pid == server?.processIdentifier {
-            // Not from this main queue job: the queue, and so quitting, would wait for the alert.
-            RunLoop.main.perform(inModes: [.common]) { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.alert("llama-server exited with status \(status)", "See Open Log for details.")
-                }
-            }
+            alertFromTask("llama-server exited with status \(status)", "See Open Log for details.")
+        }
+    }
+
+    /// An alert asked for by a task. Shown from inside one, it would hold up the main
+    /// queue, and with it quit signals, until it is closed.
+    private func alertFromTask(_ title: String, _ message: String) {
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated { self?.alert(title, message) }
         }
     }
 
