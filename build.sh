@@ -17,14 +17,17 @@ echo "built $app"
 if [ "${1:-}" = install ]; then
   mkdir -p "$HOME/Applications"
   # Quit a running copy, or "open" would only bring the old version forward.
-  # The server it started keeps running.
+  # Its server stops with it and starts again with the new one.
   running=
-  if pkill -f "^$HOME/Applications/LlamaLaunch.app/Contents/MacOS/"; then running=1; fi
+  copy="^$HOME/Applications/LlamaLaunch.app/Contents/MacOS/"
+  if pkill -f "$copy"; then
+    running=1
+    while pgrep -f "$copy" >/dev/null; do sleep 0.2; done
+  fi
   rm -rf "$HOME/Applications/LlamaLaunch.app"
   cp -R "$app" "$HOME/Applications/"
   echo "installed ~/Applications/LlamaLaunch.app"
   if [ -n "$running" ]; then
-    sleep 1
     open "$HOME/Applications/LlamaLaunch.app"
   fi
 fi

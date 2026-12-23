@@ -1,11 +1,13 @@
 # LlamaLaunch
 
-A small macOS menu bar app that starts and stops [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` and shows whether it is running.
+A small macOS menu bar app that runs [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server` while it is open and shows which model is loaded.
 
-- Menu bar icon at full strength: running. Dimmed: stopped.
-- Menu: Start / Stop, Edit Server Settings, Edit Model Presets, Open Log, Quit.
-- Quitting the app leaves the server running.
-- It detects any `llama-server` process, however it was started, and Stop stops all of them.
+- Opening the app starts the server; quitting it stops the server.
+- Menu bar icon at full strength: a model is loaded. Dimmed: none is, or it is still loading or asleep.
+- Menu: the server's state, the model and its state, Port, API Key, Allow Local Network Access, Edit Server Settings, Edit Model Presets, Open Log, Quit.
+- Changing the port, key or network access saves it to `server.ini` and restarts the server, which unloads the model. With network access on and no API key, anyone on your network can use the server.
+- Only one copy of the app can run, so there is only one server.
+- A server left on the configured port, after the app crashed for example, is replaced at launch.
 
 ## Requirements
 
@@ -31,7 +33,9 @@ Both files live in `~/.config/llama/`:
 | `server.ini` | `llama-server` options. Created from [server.ini.example](server.ini.example) on first run. |
 | `models.user.ini` | Your model presets. Created empty on first run; you fill it in. |
 
-In `server.ini`, `key = value` becomes `--key value` and a key on its own becomes `--key`. `env.NAME = value` sets an environment variable and `binary` sets the server program. Restart the server to apply changes; the app does not need rebuilding.
+`api-key` is given to the server as the `LLAMA_API_KEY` environment variable, so it does not show in the process list.
+
+In `server.ini`, `key = value` becomes `--key value` and a key on its own becomes `--key`. `env.NAME = value` sets an environment variable and `binary` sets the server program. Quit and reopen the app to apply changes; the app does not need rebuilding.
 
 `llama-server` also lists every model in the Hugging Face cache, with default settings. To list only your presets, add this line, and give each preset its files as full paths:
 
@@ -46,7 +50,7 @@ The server log is at `~/Library/Logs/llama-server.log` and is overwritten on eac
 ## Command line
 
 ```sh
-~/Applications/LlamaLaunch.app/Contents/MacOS/LlamaLaunch --status   # or --start, --stop, --print-command
+~/Applications/LlamaLaunch.app/Contents/MacOS/LlamaLaunch --print-command   # the server command from server.ini
 ```
 
 ## Test

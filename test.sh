@@ -1,20 +1,37 @@
 #!/bin/sh
-# Checks config parsing and start/stop against a stand-in server, so a real
-# llama-server is left alone.
+# Checks config parsing and that the server starts and stops with the app, against
+# a stand-in server, so a real llama-server is left alone.
 set -eu
 cd "$(dirname "$0")"
 ./build.sh >/dev/null
 
 tmp=$(mktemp -d)
-trap 'pkill -f "$tmp/llama-fake" 2>/dev/null || true; rm -rf "$tmp"' EXIT
+app_pid=
+trap 'kill $app_pid 2>/dev/null || true; pkill -f "$tmp/llama-fake" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 cat >"$tmp/fake.swift" <<'SWIFT'
 import Foundation
 print(ProcessInfo.processInfo.environment["FAKE_DIR"] ?? "unset")
+print(ProcessInfo.processInfo.environment["LLAMA_API_KEY"] ?? "unset")
 fflush(stdout)
+// Listens on --port, as a server left behind would.
+if let i = CommandLine.arguments.firstIndex(of: "--port"),
+   let port = UInt16(CommandLine.arguments[i + 1]) {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = port.bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    _ = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    listen(fd, 1)
+}
 sleep(60)
 SWIFT
 swiftc "$tmp/fake.swift" -o "$tmp/llama-fake"
-printf '# comment\nbinary = %s\nport = 1234\nmodels-preset = ~/x.ini\nurl = http://x//y/\n=\nempty =\nenv.FAKE_DIR = ~/d\nspec-default\n' \
+printf '# comment\nbinary = %s\nport = 47213\nmodels-preset = ~/x.ini\nurl = http://x//y/\n=\nempty =\nenv.FAKE_DIR = ~/d\napi-key = secret\nspec-default\n' \
   "$tmp/llama-fake" >"$tmp/server.ini"
 
 export LLAMALAUNCH_CONFIG="$tmp/server.ini" LLAMALAUNCH_LOG="$tmp/server.log"
@@ -25,23 +42,36 @@ check() {
 }
 
 check command "$("$bin" --print-command | tr '\n' ' ')" \
-  "$tmp/llama-fake --port 1234 --models-preset $HOME/x.ini --url http://x//y/ --spec-default "
-check "stopped at first" "$("$bin" --status)" stopped
-"$bin" --start
-sleep 1
-check "running after start" "$("$bin" --status)" running
-check "environment variable" "$(cat "$tmp/server.log")" "$HOME/d"
-"$bin" --stop
-sleep 1
-check "stopped after stop" "$("$bin" --status)" stopped
+  "$tmp/llama-fake --port 47213 --models-preset $HOME/x.ini --url http://x//y/ --spec-default "
+# The pids of running stand-in servers.
+servers() { pgrep -f "^$tmp/llama-fake" | tr '\n' ' '; }
+open_app() { "$bin" 2>/dev/null & app_pid=$!; sleep 3; }
+close_app() { kill "$app_pid"; wait "$app_pid" || true; app_pid=; }
 
-# A name full of regex characters, and a server that dies at once.
-printf 'binary = /usr/bin/false\n' >"$tmp/server.ini"
-check "failed start is reported" "$("$bin" --start 2>/dev/null && echo 0 || echo $?)" 1
-cp "$tmp/llama-fake" "$tmp/llama-fake++"
-printf 'binary = %s\n' "$tmp/llama-fake++" >"$tmp/server.ini"
-"$bin" --start
-check "odd name runs" "$("$bin" --status)" running
-"$bin" --stop
-sleep 1
-check "odd name stops" "$("$bin" --status)" stopped
+open_app
+first=$(servers)
+check "server starts with the app" "$(echo $first | wc -w | tr -d ' ')" 1
+check "environment variables" "$(cat "$tmp/server.log" | tr '\n' ' ')" "$HOME/d secret "
+"$bin" 2>/dev/null & second=$!
+sleep 3
+check "a second app quits" "$(kill -0 $second 2>/dev/null && echo running || echo quit)" quit
+check "and leaves the server alone" "$(servers)" "$first"
+close_app
+check "server stops with the app" "$(servers)" ""
+
+open_app
+first=$(servers)
+kill -9 "$app_pid"; wait "$app_pid" 2>/dev/null || true
+check "server survives a crash" "$(servers)" "$first"
+open_app
+check "leftover server is replaced" "$(servers | wc -w | tr -d ' ')" 1
+check "by a new one" "$([ "$(servers)" != "$first" ] && echo new)" new
+close_app
+
+# The app shows an alert for this one, and must still quit while it is open.
+printf 'binary = /usr/bin/false\nport = 47213\n' >"$tmp/server.ini"
+open_app
+sleep 3
+kill "$app_pid"
+sleep 2
+check "quits with an error showing" "$(kill -0 $app_pid 2>/dev/null && echo running || echo quit)" quit

@@ -18,20 +18,55 @@ struct ServerConfig {
     /// Variables set for the server on top of the app's own.
     var environment: [String: String] = [:]
 
-    var port: String? { value(of: "port") }
+    var port: String { value(of: "port") ?? "8080" }
+    var host: String { value(of: "host") ?? "127.0.0.1" }
+    /// A key the server accepts, to ask it things with.
+    var apiKey: String? {
+        let keys = environment["LLAMA_API_KEY"] ?? ProcessInfo.processInfo.environment["LLAMA_API_KEY"]
+        if let key = keys?.split(separator: ",").first { return String(key) }
+        guard let path = value(of: "api-key-file"),
+              let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return text.split(whereSeparator: \.isNewline).first { !$0.hasPrefix("#") }.map(String.init)
+    }
+    private var isOnEveryInterface: Bool { ["0.0.0.0", "::"].contains(host) }
+    /// Reachable from other machines. llama-server's default is this Mac only.
+    var isOnNetwork: Bool { !["127.0.0.1", "localhost", "::1"].contains(host) }
     var presetsURL: URL {
         value(of: "models-preset").map { URL(fileURLWithPath: $0) }
             ?? defaultPresetsURL
     }
-    /// The binary's name, escaped because pgrep and pkill take a regular expression.
-    var processPattern: String {
-        NSRegularExpression.escapedPattern(for: URL(fileURLWithPath: binary).lastPathComponent)
+    var binaryName: String { URL(fileURLWithPath: binary).lastPathComponent }
+
+    /// Where this Mac reaches the server, to ask it which model is loaded.
+    var modelsURL: URL? {
+        URL(string: "http://\(Self.inURL(isOnEveryInterface ? "127.0.0.1" : host)):\(port)/models")
+    }
+
+    /// Where clients reach the server.
+    var address: String {
+        let name = isOnEveryInterface ? ProcessInfo.processInfo.hostName : host
+        return "\(Self.inURL(name)):\(port)"
+    }
+
+    /// An IPv6 address goes in brackets.
+    private static func inURL(_ host: String) -> String {
+        host.contains(":") ? "[\(host)]" : host
     }
 
     private func value(of key: String) -> String? {
-        guard let index = arguments.firstIndex(of: "--" + key),
+        guard let index = arguments.lastIndex(of: "--" + key),
               index + 1 < arguments.count else { return nil }
         return arguments[index + 1]
+    }
+
+    /// The key and value on a line, or nil for a blank line or a comment.
+    static func parse(_ rawLine: some StringProtocol) -> (key: String, value: String?)? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { return nil }
+        let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        if parts[0].isEmpty { return nil }
+        return (parts[0], parts.count > 1 ? parts[1] : nil)
     }
 
     /// `key = value` becomes `--key value`, a bare `key` becomes `--key`,
@@ -40,15 +75,9 @@ struct ServerConfig {
         var config = ServerConfig()
         let text = try String(contentsOf: configURL, encoding: .utf8)
         for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") { continue }
-
-            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-            let key = parts[0]
-            var value = parts.count > 1 ? parts[1] : nil
-            // A half-written line is ignored, leaving the server's default.
-            if key.isEmpty || value == "" { continue }
+            // A comment or a half-written line is ignored, leaving the server's default.
+            guard let (key, written) = parse(rawLine), written != "" else { continue }
+            var value = written
             // Only a leading ~/ is expanded, so URLs and JSON pass through untouched.
             if let path = value, path.hasPrefix("~/") {
                 value = fileURL(String(path.dropFirst(2))).path
@@ -56,6 +85,11 @@ struct ServerConfig {
 
             if key == "binary" {
                 if let value { config.binary = value }
+                continue
+            }
+            // By environment, so that the key does not show in the process list.
+            if key == "api-key" {
+                if let value { config.environment["LLAMA_API_KEY"] = value }
                 continue
             }
             if key.hasPrefix("env.") {
@@ -69,6 +103,28 @@ struct ServerConfig {
     }
 }
 
+/// Writes `key = value` to server.ini, or removes the key when there is no value.
+/// Comments and other lines stay as they are.
+func saveSetting(_ key: String, _ value: String?) throws {
+    var lines = try String(contentsOf: configURL, encoding: .utf8)
+        .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+    if lines.last == "" { lines.removeLast() }
+    func isSetting(_ line: String) -> Bool { ServerConfig.parse(line)?.key == key }
+    let index = lines.firstIndex(where: isSetting)
+    lines.removeAll(where: isSetting)
+    if let value { lines.insert("\(key) = \(value)", at: index ?? lines.count) }
+    // Through a symlink, so that a linked settings file stays linked.
+    let file = configURL.resolvingSymlinksInPath()
+    try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file, options: .atomic)
+    protectConfig()
+}
+
+/// server.ini may hold the API key, so only its owner may read it.
+func protectConfig() {
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                           ofItemAtPath: configURL.resolvingSymlinksInPath().path)
+}
+
 /// On first run, creates the settings and presets files so there is something to edit
 /// and llama-server does not refuse to start over a missing presets file.
 func createConfigIfMissing() {
@@ -79,6 +135,7 @@ func createConfigIfMissing() {
                                    withIntermediateDirectories: true)
         try? files.copyItem(at: example, to: configURL)
     }
+    protectConfig()
     // Only the default location: a mistyped custom path should still be reported.
     if (try? ServerConfig.load())?.presetsURL.path == defaultPresetsURL.path,
        !files.fileExists(atPath: defaultPresetsURL.path) {
@@ -88,23 +145,49 @@ func createConfigIfMissing() {
     }
 }
 
-@discardableResult
-func run(_ tool: String, _ arguments: [String]) -> Int32 {
+/// What a tool prints, or nothing if it cannot be run.
+func output(_ tool: String, _ arguments: [String]) -> String {
     let process = Process()
+    let pipe = Pipe()
     process.executableURL = URL(fileURLWithPath: tool)
     process.arguments = arguments
-    process.standardOutput = FileHandle.nullDevice
-    do { try process.run() } catch { return -1 }
+    process.standardOutput = pipe
+    do { try process.run() } catch { return "" }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    return process.terminationStatus
+    return String(decoding: data, as: UTF8.self)
 }
 
-func isRunning(_ config: ServerConfig) -> Bool {
-    run("/usr/bin/pgrep", ["-x", config.processPattern]) == 0
+/// Asks a server to quit and waits for it, forcing it if it takes too long.
+/// Only one signal is sent first: a second one makes llama-server quit abruptly.
+func end(_ pid: pid_t, while isAlive: () -> Bool) {
+    kill(pid, SIGTERM)
+    let deadline = Date(timeIntervalSinceNow: 15)
+    while isAlive() {
+        if Date() > deadline {
+            kill(pid, SIGKILL)
+            return
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+    }
 }
 
-func stopServer(_ config: ServerConfig) {
-    run("/usr/bin/pkill", ["-x", config.processPattern])
+/// The processes listening on a port.
+func listeners(on port: String) -> [pid_t] {
+    output("/usr/sbin/lsof", ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"])
+        .split(whereSeparator: \.isNewline).compactMap { pid_t($0) }
+}
+
+/// Ends a server left on our port, by a crashed app for example. Anything else
+/// listening there, and llama-server on other ports, is left alone.
+func endLeftoverServer(_ config: ServerConfig) {
+    for pid in listeners(on: config.port) {
+        let path = output("/bin/ps", ["-o", "comm=", "-p", "\(pid)"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if URL(fileURLWithPath: path).lastPathComponent == config.binaryName {
+            end(pid) { kill(pid, 0) == 0 }
+        }
+    }
 }
 
 /// Whether the server ended on its own with an error, as opposed to being told to quit.
@@ -115,10 +198,9 @@ func failed(_ process: Process) -> Bool {
     return process.terminationStatus != 0
 }
 
-/// Starts the server with its output going to the log. It keeps running if the app quits.
-@discardableResult
+/// Starts the server with its output going to the log.
 func startServer(_ config: ServerConfig,
-                 onExit: (@Sendable (_ status: Int32, _ failed: Bool) -> Void)? = nil) throws -> Process {
+                 onExit: @escaping @Sendable (Process) -> Void) throws -> Process {
     FileManager.default.createFile(atPath: logURL.path, contents: nil)
     let log = try FileHandle(forWritingTo: logURL)
     let process = Process()
@@ -129,19 +211,61 @@ func startServer(_ config: ServerConfig,
     process.standardInput = FileHandle.nullDevice
     process.standardOutput = log
     process.standardError = log
-    process.terminationHandler = { onExit?($0.terminationStatus, failed($0)) }
+    process.terminationHandler = onExit
     try process.run()
     return process
+}
+
+/// The part of a single model server's `/props` reply that says whether it sleeps.
+struct Props: Decodable {
+    var is_sleeping: Bool?
+}
+
+/// The part of the server's `/models` reply the menu shows.
+struct ModelList: Decodable {
+    struct Model: Decodable {
+        struct Status: Decodable {
+            var value: String
+            var failed: Bool?
+        }
+        var id: String
+        /// Absent when the server was started with a single model rather than presets.
+        var status: Status?
+        var state: String { status?.value ?? "loaded" }
+    }
+    var data: [Model]
+
+    /// One line for each model that is in use, or that failed to load.
+    var lines: [String] {
+        data.compactMap { model in
+            let name = URL(fileURLWithPath: model.id).lastPathComponent
+            switch model.state {
+            case "loaded": return "\(name): loaded"
+            case "loading": return "\(name): loading…"
+            case "sleeping": return "\(name): asleep, wakes on request"
+            case "downloading": return "\(name): downloading…"
+            default: return model.status?.failed == true ? "\(name): failed to load" : nil
+            }
+        }
+    }
+
+    /// Whether a model is in memory, ready to answer.
+    var isLoaded: Bool { data.contains { $0.state == "loaded" } }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private var toggleItem = NSMenuItem()
-    private var stopRequested = false
-    /// Until when a server that was told to stop is shown as stopping.
-    private var stoppingUntil = Date.distantPast
+    private let menu = NSMenu()
+    private var modelItems: [NSMenuItem] = []
+    private var config = ServerConfig()
+    private var server: Process?
+    private var address = ""
+    private lazy var portItem = entry("", #selector(editPort))
+    private lazy var keyItem = entry("", #selector(editKey))
+    private lazy var networkItem = entry("", #selector(toggleNetwork))
+    private var signalSources: [any DispatchSourceSignal] = []
 
     /// The llama.cpp logo, tinted by macOS to match the menu bar.
     private let icon: NSImage? = {
@@ -153,13 +277,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        createConfigIfMissing()
-
-        let menu = NSMenu()
         menu.delegate = self
         menu.addItem(statusLine)
-        toggleItem = entry("Start", #selector(toggle))
-        menu.addItem(toggleItem)
+        menu.addItem(.separator())
+        menu.addItem(portItem)
+        menu.addItem(keyItem)
+        menu.addItem(networkItem)
         menu.addItem(.separator())
         menu.addItem(entry("Edit Server Settings", #selector(editSettings)))
         menu.addItem(entry("Edit Model Presets", #selector(editPresets)))
@@ -169,8 +292,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                      action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         item.menu = menu
         item.button?.image = icon
+        addEditShortcuts()
+        show(nil)
 
-        refresh()
+        quitOnSignals()
+        start()
+
         let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -178,7 +305,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) { refresh() }
+    /// The server lives as long as the app does.
+    func applicationWillTerminate(_ notification: Notification) {
+        stop()
+    }
+
+    private func stop() {
+        guard let server, server.isRunning else { return }
+        self.server = nil // so that its exit is not reported as a failure
+        end(server.processIdentifier) { server.isRunning }
+    }
+
+    /// Cut, copy and paste in a text field work only if a menu has their shortcuts.
+    private func addEditShortcuts() {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let holder = NSMenuItem()
+        holder.submenu = edit
+        NSApp.mainMenu = NSMenu()
+        NSApp.mainMenu?.addItem(holder)
+    }
+
+    /// Without this, `kill` or Ctrl-C would end the app and leave the server behind.
+    private func quitOnSignals() {
+        for number in [SIGTERM, SIGINT] {
+            // A handler that does nothing, not SIG_IGN, which the server would inherit.
+            signal(number) { _ in }
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
+    private func start() {
+        do {
+            config = try ServerConfig.load()
+            endLeftoverServer(config)
+            address = config.address
+            server = try startServer(config) { [weak self] process in
+                let (pid, status, failed) = (process.processIdentifier,
+                                             process.terminationStatus, failed(process))
+                Task { @MainActor in self?.serverExited(pid, status, failed: failed) }
+            }
+        } catch {
+            alert("Could not start llama", error.localizedDescription)
+        }
+        refresh()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        showSettings()
+        refresh()
+    }
+
+    /// The settings in the file, which may have been edited since the server started.
+    private var saved: ServerConfig { (try? ServerConfig.load()) ?? config }
+
+    private func showSettings() {
+        let saved = saved
+        portItem.title = "Port: \(saved.port)…"
+        keyItem.title = saved.apiKey == nil ? "API Key: none…" : "API Key: set…"
+        networkItem.title = saved.isOnNetwork && saved.apiKey == nil
+            ? "Allow Local Network Access (no API key!)" : "Allow Local Network Access"
+        networkItem.state = saved.isOnNetwork ? .on : .off
+    }
 
     private func entry(_ title: String, _ action: Selector) -> NSMenuItem {
         let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -187,44 +381,124 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
-        let config = (try? ServerConfig.load()) ?? ServerConfig()
-        let running = isRunning(config)
-        let port = config.port.map { " on port \($0)" } ?? ""
-        if !running { stoppingUntil = .distantPast }
-        let stopping = Date() < stoppingUntil
-        statusLine.title = stopping ? "llama is stopping…"
-            : running ? "llama is running\(port)" : "llama is stopped"
-        toggleItem.title = running ? "Stop" : "Start"
-        // A second signal makes llama-server quit abruptly. No action greys the item out.
-        toggleItem.action = stopping ? nil : #selector(toggle)
-
-        item.button?.appearsDisabled = !running
-        item.button?.toolTip = statusLine.title
-    }
-
-    @objc private func toggle() {
-        do {
-            let config = try ServerConfig.load()
-            if isRunning(config) {
-                stopRequested = true
-                stoppingUntil = Date(timeIntervalSinceNow: 10)
-                stopServer(config)
-            } else {
-                stopRequested = false
-                try startServer(config) { [weak self] status, failed in
-                    Task { @MainActor in self?.serverExited(status, failed: failed) }
+        guard server?.isRunning == true, let url = config.modelsURL else {
+            show(nil)
+            return
+        }
+        Task {
+            var list = await fetch(ModelList.self, url)
+            if list?.data.first?.status == nil, list?.data.isEmpty == false {
+                let props = url.deletingLastPathComponent().appendingPathComponent("props")
+                if await fetch(Props.self, props)?.is_sleeping == true {
+                    list?.data[0].status = .init(value: "sleeping")
                 }
             }
-        } catch {
-            alert("Could not start or stop llama", error.localizedDescription)
+            show(list)
         }
-        refresh()
     }
 
-    private func serverExited(_ status: Int32, failed: Bool) {
+    private func fetch<Reply: Decodable>(_ type: Reply.Type, _ url: URL) async -> Reply? {
+        var request = URLRequest(url: url, timeoutInterval: 2)
+        if let key = config.apiKey {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        let reply = try? await URLSession.shared.data(for: request)
+        return reply.flatMap { try? JSONDecoder().decode(type, from: $0.0) }
+    }
+
+    /// Updates the menu and icon. No list means the server is stopped or not answering yet.
+    private func show(_ reply: ModelList?) {
+        let running = server?.isRunning == true
+        // The server may have gone while we waited for its reply.
+        let list = running ? reply : nil
+        statusLine.title = !running ? "llama is stopped, quit and reopen to retry"
+            : list == nil ? "llama is starting…"
+            : "llama is running at \(address)"
+
+        var lines = list?.lines ?? []
+        if list != nil && lines.isEmpty { lines = ["No model loaded"] }
+        if lines != modelItems.map(\.title) {
+            modelItems.forEach(menu.removeItem)
+            modelItems = lines.map { NSMenuItem(title: $0, action: nil, keyEquivalent: "") }
+            for (offset, line) in modelItems.enumerated() {
+                menu.insertItem(line, at: 1 + offset)
+            }
+        }
+
+        item.button?.appearsDisabled = list?.isLoaded != true
+        item.button?.toolTip = ([statusLine.title] + lines).joined(separator: "\n")
+    }
+
+    /// Saves a setting and restarts the server so that it applies.
+    private func apply(_ key: String, _ value: String?, replacing other: String? = nil) {
+        do {
+            createConfigIfMissing()
+            if let other { try saveSetting(other, nil) }
+            try saveSetting(key, value)
+        } catch {
+            alert("Could not save the setting", error.localizedDescription)
+            return
+        }
+        stop()
+        show(nil)
+        start()
+    }
+
+    /// Asks for a line of text. Nil means cancelled.
+    private func ask(_ title: String, _ message: String, _ current: String) -> String? {
+        let box = NSAlert()
+        box.messageText = title
+        box.informativeText = message
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = current
+        box.accessoryView = field
+        box.window.initialFirstResponder = field
+        box.addButton(withTitle: "Save and Restart")
+        box.addButton(withTitle: "Cancel")
+        NSApp.activate()
+        guard box.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue.components(separatedBy: .newlines).joined()
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    @objc private func editPort() {
+        let current = saved.port
+        guard let port = ask("Server port", "Restarting unloads the model.", current),
+              port != current else { return }
+        guard let number = UInt16(port), number > 0 else {
+            alert("Not a port number", "Enter a number from 1 to 65535.")
+            return
+        }
+        // Restarting would end a llama-server that is already there.
+        guard listeners(on: String(number)).allSatisfy({ $0 == server?.processIdentifier }) else {
+            alert("Port \(number) is in use", "Choose another one.")
+            return
+        }
+        apply("port", String(number))
+    }
+
+    @objc private func editKey() {
+        let current = saved.environment["LLAMA_API_KEY"] ?? ""
+        guard let key = ask("API key", "Clients must send this key. Leave it empty for none. "
+                            + "Restarting unloads the model.", current),
+              key != current else { return }
+        apply("api-key", key.isEmpty ? nil : key, replacing: "env.LLAMA_API_KEY")
+    }
+
+    @objc private func toggleNetwork() {
+        apply("host", saved.isOnNetwork ? "127.0.0.1" : "0.0.0.0")
+    }
+
+    private func serverExited(_ pid: pid_t, _ status: Int32, failed: Bool) {
         refresh()
-        if failed && !stopRequested {
-            alert("llama-server exited with status \(status)", "See Open Log for details.")
+        // A server we stopped on purpose is no longer `server`.
+        if failed && pid == server?.processIdentifier {
+            // Not from this main queue job: the queue, and so quitting, would wait for the alert.
+            RunLoop.main.perform(inModes: [.common]) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.alert("llama-server exited with status \(status)", "See Open Log for details.")
+                }
+            }
         }
     }
 
@@ -251,7 +525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func editPresets() {
-        openInTextEditor(((try? ServerConfig.load()) ?? ServerConfig()).presetsURL)
+        openInTextEditor(saved.presetsURL)
     }
     @objc private func openLog() { openInTextEditor(logURL) }
 }
@@ -261,34 +535,25 @@ func fail(_ message: String, code: Int32) -> Never {
     exit(code)
 }
 
-// Command-line use: LlamaLaunch --status | --start | --stop | --print-command
+// Command-line use: LlamaLaunch --print-command
 if let command = CommandLine.arguments.dropFirst().first, command.hasPrefix("--") {
-    createConfigIfMissing()
     do {
+        guard command == "--print-command" else { fail("unknown option \(command)", code: 2) }
+        createConfigIfMissing()
         let config = try ServerConfig.load()
-        switch command {
-        case "--status":
-            print(isRunning(config) ? "running" : "stopped")
-        case "--start":
-            if !isRunning(config) {
-                let server = try startServer(config)
-                Thread.sleep(forTimeInterval: 1) // long enough to catch a bad option
-                if !server.isRunning && failed(server) {
-                    fail("llama-server exited with status \(server.terminationStatus), see \(logURL.path)",
-                         code: 1)
-                }
-            }
-        case "--stop":
-            stopServer(config)
-        case "--print-command":
-            print(([config.binary] + config.arguments).joined(separator: "\n"))
-        default:
-            fail("unknown option \(command)", code: 2)
-        }
+        print(([config.binary] + config.arguments).joined(separator: "\n"))
     } catch {
         fail(error.localizedDescription, code: 1)
     }
     exit(0)
+}
+
+// Only one copy may run, or each would replace the other's server. The lock lasts as
+// long as this process, however it ends, and the server does not inherit it.
+createConfigIfMissing()
+let lock = open(configURL.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+if lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK {
+    fail("LlamaLaunch is already running", code: 0)
 }
 
 let app = NSApplication.shared

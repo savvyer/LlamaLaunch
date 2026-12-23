@@ -1,7 +1,7 @@
 # llama-server options used by LlamaLaunch.
 # "key = value" becomes "--key value"; a key on its own becomes "--key".
 # "env.NAME = value" sets an environment variable for the server.
-# Paths may start with ~/. Changes apply the next time you start the server.
+# Paths may start with ~/. Changes apply the next time you open the app.
 # Per-model settings belong in models.user.ini, next to this file.
 
 binary = /opt/homebrew/bin/llama-server
