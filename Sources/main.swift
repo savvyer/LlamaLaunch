@@ -125,11 +125,14 @@ struct ServerConfig {
             config.environment["PYTHONDONTWRITEBYTECODE"] = "1"
         }
         // A model on disk goes by its name in splash.ini. Splash wants an owner before it,
-        // and takes only letters, digits, dots, underscores and single dashes.
+        // and takes only Latin letters, digits, underscores and single dots and dashes.
         if let model = config.model, config.value(of: "model") == nil,
            config.value(of: "model-dir") != nil {
-            let name = model.split { !($0.isASCII && ($0.isLetter || $0.isNumber) || "._".contains($0)) }
-            config.arguments += ["--model", "splash/" + name.joined(separator: "-")]
+            let name = model.split(separator: ".").map { part in
+                part.split { !($0.isASCII && ($0.isLetter || $0.isNumber) || $0 == "_") }
+                    .joined(separator: "-")
+            }.filter { !$0.isEmpty }.joined(separator: ".")
+            config.arguments += ["--model", "splash/" + (name.isEmpty ? "model" : name)]
         }
         // Splash refuses requests to the Mac's name unless told of it.
         if config.isOnEveryInterface {
@@ -375,7 +378,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var modelItems: [NSMenuItem] = []
     private var config = ServerConfig()
     private var server: Process?
-    private var address = ""
     private let engineItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let splashModelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private lazy var settingsItem = entry("", #selector(editSettings))
@@ -473,7 +475,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 refresh()
                 return
             }
-            address = config.address
             server = try startServer(config) { [weak self] process in
                 let (pid, status, failed) = (process.processIdentifier,
                                              process.terminationStatus, failed(process))
@@ -607,7 +608,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let name = config.engine.rawValue
         statusLine.title = !running ? "\(name) is stopped, quit and reopen to retry"
             : list == nil ? "\(name) is starting…"
-            : "\(name) is running at \(address)"
+            : "\(name) is running at \(config.address)"
 
         var lines = list?.lines ?? []
         if list != nil && lines.isEmpty { lines = [.init(text: "No model loaded")] }
@@ -663,14 +664,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .trimmingCharacters(in: .whitespaces)
     }
 
-    /// Choosing the current one again starts it if it has stopped.
+    /// Whether a choice is already saved and running. If not, choosing it restarts the server.
+    private func isCurrent(_ choice: NSMenuItem, _ running: String?) -> Bool {
+        choice.state == .on && choice.title == running && server?.isRunning == true
+    }
+
     @objc private func chooseEngine(_ sender: NSMenuItem) {
-        if sender.state == .on && server?.isRunning == true { return }
+        if isCurrent(sender, config.engine.rawValue) { return }
         apply("engine", sender.title.lowercased(), in: serverConfigURL)
     }
 
     @objc private func chooseSplashModel(_ sender: NSMenuItem) {
-        if sender.title == config.model && server?.isRunning == true { return }
+        if isCurrent(sender, config.model) { return }
         apply("selected", sender.title)
     }
 

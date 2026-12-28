@@ -71,8 +71,8 @@ close_app
 
 # Splash: its own settings and port, and only the selected model's lines.
 printf 'engine = splash\nbinary = %s\nport = 47213\n' "$tmp/llama-fake" >"$tmp/server.ini"
-printf 'binary = %s\nport = 47214\napi-key = other\n%s\n[one]\nmodel = a/b:Q4\n[two/b:Q4 x]\nmodel-dir = ~/m.gguf\nlanguage-only\n' \
-  "$tmp/llama-fake" "selected = two/b:Q4 x" >"$tmp/splash.ini"
+printf 'binary = %s\nport = 47214\napi-key = other\nselected = two/b:Q4 x\n[one]\nmodel = a/b:Q4\n[two/b:Q4 x]\nmodel-dir = ~/m.gguf\nlanguage-only\n' \
+  "$tmp/llama-fake" >"$tmp/splash.ini"
 check "selected Splash model" "$("$bin" --print-command | tr '\n' ' ')" \
   "$tmp/llama-fake serve --port 47214 --model-dir $HOME/m.gguf --language-only --model splash/two-b-Q4-x "
 open_app
