@@ -8,26 +8,59 @@ func fileURL(_ relativePath: String, override variable: String? = nil) -> URL {
     return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(relativePath)
 }
 
-let configURL = fileURL(".config/llama/server.ini", override: "LLAMALAUNCH_CONFIG")
+let serverConfigURL = fileURL(".config/llama/server.ini", override: "LLAMALAUNCH_CONFIG")
+/// Splash's settings and models, next to server.ini.
+let splashConfigURL = serverConfigURL.deletingLastPathComponent().appendingPathComponent("splash.ini")
 let defaultPresetsURL = fileURL(".config/llama/models.user.ini")
-let logURL = fileURL("Library/Logs/llama-server.log", override: "LLAMALAUNCH_LOG")
+
+/// The program that serves the models. Only one runs at a time.
+enum Engine: String, CaseIterable {
+    case llama = "llama.cpp"
+    case splash = "Splash"
+
+    /// The file with its settings.
+    var configURL: URL { self == .llama ? serverConfigURL : splashConfigURL }
+    /// The example in the app that the file is first made from.
+    var exampleName: String { self == .llama ? "server.ini" : "splash.ini" }
+    var logURL: URL {
+        fileURL(self == .llama ? "Library/Logs/llama-server.log" : "Library/Logs/splash-server.log",
+                override: "LLAMALAUNCH_LOG")
+    }
+    /// The variable it reads its API key from.
+    var keyVariable: String { self == .llama ? "LLAMA_API_KEY" : "SPLASH_API_KEY" }
+    var defaultPort: String { self == .llama ? "8080" : "8000" }
+    /// How long it may take to quit. Splash first finishes requests and writes its cache,
+    /// and killing it sooner could leave its engine behind with the model in memory.
+    var quitTime: TimeInterval { self == .llama ? 15 : 50 }
+}
+
+/// The Splash inside the app.
+let bundledSplash = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/splash").path
 
 struct ServerConfig {
+    var engine = Engine.llama
     var binary = "/opt/homebrew/bin/llama-server"
     var arguments: [String] = []
+    /// The models in splash.ini, and the one to serve. llama-server picks its own.
+    var models: [String] = []
+    var model: String?
     /// Variables set for the server on top of the app's own.
     var environment: [String: String] = [:]
 
-    var port: String { value(of: "port") ?? "8080" }
+    var port: String { value(of: "port") ?? engine.defaultPort }
     var host: String { value(of: "host") ?? "127.0.0.1" }
     /// A key the server accepts, to ask it things with.
     var apiKey: String? {
-        let keys = environment["LLAMA_API_KEY"] ?? ProcessInfo.processInfo.environment["LLAMA_API_KEY"]
+        let keys = environment[engine.keyVariable]
+            ?? ProcessInfo.processInfo.environment[engine.keyVariable]
+        if engine == .splash { return keys }
         if let key = keys?.split(separator: ",").first { return String(key) }
         guard let path = value(of: "api-key-file"),
               let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
         return text.split(whereSeparator: \.isNewline).first { !$0.hasPrefix("#") }.map(String.init)
     }
+    /// Looked up once, since that may wait on the network.
+    private static let hostName = ProcessInfo.processInfo.hostName
     private var isOnEveryInterface: Bool { ["0.0.0.0", "::"].contains(host) }
     /// Reachable from other machines. llama-server's default is this Mac only.
     var isOnNetwork: Bool { !["127.0.0.1", "localhost", "::1"].contains(host) }
@@ -38,13 +71,13 @@ struct ServerConfig {
     var binaryName: String { URL(fileURLWithPath: binary).lastPathComponent }
 
     /// Where this Mac reaches the server, to ask it which model is loaded.
-    var modelsURL: URL? {
-        URL(string: "http://\(Self.inURL(isOnEveryInterface ? "127.0.0.1" : host)):\(port)/models")
+    func url(_ path: String) -> URL? {
+        URL(string: "http://\(Self.inURL(isOnEveryInterface ? "127.0.0.1" : host)):\(port)/\(path)")
     }
 
     /// Where clients reach the server.
     var address: String {
-        let name = isOnEveryInterface ? ProcessInfo.processInfo.hostName : host
+        let name = isOnEveryInterface ? Self.hostName : host
         return "\(Self.inURL(name)):\(port)"
     }
 
@@ -69,14 +102,58 @@ struct ServerConfig {
         return (parts[0], parts.count > 1 ? parts[1] : nil)
     }
 
-    /// `key = value` becomes `--key value`, a bare `key` becomes `--key`,
-    /// and `env.NAME = value` sets an environment variable.
+    /// The name in a `[name]` line.
+    static func section(_ rawLine: some StringProtocol) -> String? {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard line.hasPrefix("["), line.hasSuffix("]") else { return nil }
+        return line.dropFirst().dropLast().trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The settings of the server to run: server.ini names it, and holds llama-server's.
     static func load() throws -> ServerConfig {
         var config = ServerConfig()
-        let text = try String(contentsOf: configURL, encoding: .utf8)
-        for rawLine in text.split(whereSeparator: \.isNewline) {
+        try config.read(serverConfigURL)
+        guard config.engine == .splash else { return config }
+
+        config = ServerConfig(engine: .splash, binary: "")
+        try config.read(splashConfigURL)
+        config.arguments.insert("serve", at: 0)
+        if config.binary.isEmpty {
+            config.binary = bundledSplash + "/python/bin/python3"
+            config.arguments.insert(contentsOf: ["-u", bundledSplash + "/install/launcher.py"], at: 0)
+            // Compiled files written into the app would break its signature.
+            config.environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        }
+        // A model on disk goes by its name in splash.ini. Splash wants an owner before it,
+        // and takes only letters, digits, dots, underscores and single dashes.
+        if let model = config.model, config.value(of: "model") == nil,
+           config.value(of: "model-dir") != nil {
+            let name = model.split { !($0.isASCII && ($0.isLetter || $0.isNumber) || "._".contains($0)) }
+            config.arguments += ["--model", "splash/" + name.joined(separator: "-")]
+        }
+        // Splash refuses requests to the Mac's name unless told of it.
+        if config.isOnEveryInterface {
+            config.arguments += ["--allowed-host", hostName]
+        }
+        return config
+    }
+
+    /// `key = value` becomes `--key value`, a bare `key` becomes `--key`,
+    /// and `env.NAME = value` sets an environment variable. Lines under a `[name]`
+    /// apply only when that model is the selected one, or the first if none is.
+    private mutating func read(_ file: URL) throws {
+        let lines = try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isNewline)
+        var section: String?
+        models = lines.compactMap { Self.section($0) }
+        model = models.first
+        for rawLine in lines {
+            if let name = Self.section(rawLine) {
+                section = name
+                continue
+            }
             // A comment or a half-written line is ignored, leaving the server's default.
-            guard let (key, written) = parse(rawLine), written != "" else { continue }
+            guard section == nil || section == model,
+                  let (key, written) = Self.parse(rawLine), written != "" else { continue }
             var value = written
             // Only a leading ~/ is expanded, so URLs and JSON pass through untouched.
             if let path = value, path.hasPrefix("~/") {
@@ -84,56 +161,72 @@ struct ServerConfig {
             }
 
             if key == "binary" {
-                if let value { config.binary = value }
+                if let value { binary = value }
+                continue
+            }
+            if key == "engine", engine == .llama {
+                if value?.lowercased() == "splash" { engine = .splash }
+                continue
+            }
+            if key == "selected", engine == .splash {
+                if let value, models.contains(value) { model = value }
                 continue
             }
             // By environment, so that the key does not show in the process list.
             if key == "api-key" {
-                if let value { config.environment["LLAMA_API_KEY"] = value }
+                if let value { environment[engine.keyVariable] = value }
                 continue
             }
             if key.hasPrefix("env.") {
-                if let value { config.environment[String(key.dropFirst(4))] = value }
+                if let value { environment[String(key.dropFirst(4))] = value }
                 continue
             }
-            config.arguments.append("--" + key)
-            if let value { config.arguments.append(value) }
+            arguments.append("--" + key)
+            if let value { arguments.append(value) }
         }
-        return config
     }
 }
 
-/// Writes `key = value` to server.ini, or removes the key when there is no value.
-/// Comments and other lines stay as they are.
-func saveSetting(_ key: String, _ value: String?) throws {
-    var lines = try String(contentsOf: configURL, encoding: .utf8)
+/// Writes `key = value` to a settings file, or removes the key when there is no value.
+/// Comments, other lines and the models' own settings stay as they are.
+func saveSetting(_ key: String, _ value: String?, in url: URL) throws {
+    var lines = try String(contentsOf: url, encoding: .utf8)
         .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
     if lines.last == "" { lines.removeLast() }
     func isSetting(_ line: String) -> Bool { ServerConfig.parse(line)?.key == key }
-    let index = lines.firstIndex(where: isSetting)
-    lines.removeAll(where: isSetting)
-    if let value { lines.insert("\(key) = \(value)", at: index ?? lines.count) }
+    let end = lines.firstIndex { ServerConfig.section($0) != nil } ?? lines.count
+    var general = Array(lines[..<end])
+    let last = general.lastIndex { ServerConfig.parse($0) != nil }.map { $0 + 1 }
+    let index = general.firstIndex(where: isSetting) ?? last ?? general.count
+    general.removeAll(where: isSetting)
+    if let value { general.insert("\(key) = \(value)", at: index) }
+    lines.replaceSubrange(..<end, with: general)
     // Through a symlink, so that a linked settings file stays linked.
-    let file = configURL.resolvingSymlinksInPath()
+    let file = url.resolvingSymlinksInPath()
     try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: file, options: .atomic)
     protectConfig()
 }
 
-/// server.ini may hold the API key, so only its owner may read it.
+/// The settings files may hold an API key, so only their owner may read them.
 func protectConfig() {
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600],
-                                           ofItemAtPath: configURL.resolvingSymlinksInPath().path)
+    for engine in Engine.allCases {
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: engine.configURL.resolvingSymlinksInPath().path)
+    }
 }
 
 /// On first run, creates the settings and presets files so there is something to edit
 /// and llama-server does not refuse to start over a missing presets file.
 func createConfigIfMissing() {
     let files = FileManager.default
-    if !files.fileExists(atPath: configURL.path),
-       let example = Bundle.main.url(forResource: "server.ini", withExtension: "example") {
-        try? files.createDirectory(at: configURL.deletingLastPathComponent(),
+    for engine in Engine.allCases where !files.fileExists(atPath: engine.configURL.path) {
+        let url = engine.configURL
+        guard let example = Bundle.main.url(forResource: engine.exampleName,
+                                            withExtension: "example") else { continue }
+        try? files.createDirectory(at: url.deletingLastPathComponent(),
                                    withIntermediateDirectories: true)
-        try? files.copyItem(at: example, to: configURL)
+        try? files.copyItem(at: example, to: url)
     }
     protectConfig()
     // Only the default location: a mistyped custom path should still be reported.
@@ -160,9 +253,9 @@ func output(_ tool: String, _ arguments: [String]) -> String {
 
 /// Asks a server to quit and waits for it, forcing it if it takes too long.
 /// Only one signal is sent first: a second one makes llama-server quit abruptly.
-func end(_ pid: pid_t, while isAlive: () -> Bool) {
+func end(_ pid: pid_t, within time: TimeInterval, while isAlive: () -> Bool) {
     kill(pid, SIGTERM)
-    let deadline = Date(timeIntervalSinceNow: 15)
+    let deadline = Date(timeIntervalSinceNow: time)
     while isAlive() {
         if Date() > deadline {
             kill(pid, SIGKILL)
@@ -179,13 +272,15 @@ func listeners(on port: String) -> [pid_t] {
 }
 
 /// Ends a server left on our port, by a crashed app for example. Anything else
-/// listening there, and llama-server on other ports, is left alone.
+/// listening there, and servers on other ports, are left alone.
 func endLeftoverServer(_ config: ServerConfig) {
     for pid in listeners(on: config.port) {
         let path = output("/bin/ps", ["-o", "comm=", "-p", "\(pid)"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if URL(fileURLWithPath: path).lastPathComponent == config.binaryName {
-            end(pid) { kill(pid, 0) == 0 }
+        // The app's Splash runs under a Python of its own, in whichever copy of the app.
+        let isBundledSplash = path.contains("/LlamaLaunch.app/Contents/Resources/splash/python/")
+        if isBundledSplash || URL(fileURLWithPath: path).lastPathComponent == config.binaryName {
+            end(pid, within: config.engine.quitTime) { kill(pid, 0) == 0 }
         }
     }
 }
@@ -201,6 +296,7 @@ func failed(_ process: Process) -> Bool {
 /// Starts the server with its output going to the log.
 func startServer(_ config: ServerConfig,
                  onExit: @escaping @Sendable (Process) -> Void) throws -> Process {
+    let logURL = config.engine.logURL
     FileManager.default.createFile(atPath: logURL.path, contents: nil)
     let log = try FileHandle(forWritingTo: logURL)
     let process = Process()
@@ -219,6 +315,12 @@ func startServer(_ config: ServerConfig,
 /// The part of a single model server's `/props` reply that says whether it sleeps.
 struct Props: Decodable {
     var is_sleeping: Bool?
+}
+
+/// The part of Splash's `/status` reply that says whether the model is in memory.
+struct SplashStatus: Decodable {
+    struct Weights: Decodable { var released: Bool }
+    var weights: Weights
 }
 
 /// The part of the server's `/models` reply the menu shows.
@@ -274,6 +376,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var config = ServerConfig()
     private var server: Process?
     private var address = ""
+    private let engineItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let splashModelItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private lazy var settingsItem = entry("", #selector(editSettings))
+    private lazy var presetsItem = entry("Edit Model Presets", #selector(editPresets))
     private lazy var portItem = entry("", #selector(editPort))
     private lazy var keyItem = entry("", #selector(editKey))
     private lazy var networkItem = entry("", #selector(toggleNetwork))
@@ -292,12 +398,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(statusLine)
         menu.addItem(.separator())
+        engineItem.submenu = NSMenu()
+        splashModelItem.submenu = NSMenu()
+        menu.addItem(engineItem)
+        menu.addItem(splashModelItem)
         menu.addItem(portItem)
         menu.addItem(keyItem)
         menu.addItem(networkItem)
         menu.addItem(.separator())
-        menu.addItem(entry("Edit Server Settings", #selector(editSettings)))
-        menu.addItem(entry("Edit Model Presets", #selector(editPresets)))
+        menu.addItem(settingsItem)
+        menu.addItem(presetsItem)
         menu.addItem(entry("Open Log", #selector(openLog)))
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit LlamaLaunch",
@@ -325,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stop() {
         guard let server, server.isRunning else { return }
         self.server = nil // so that its exit is not reported as a failure
-        end(server.processIdentifier) { server.isRunning }
+        end(server.processIdentifier, within: config.engine.quitTime) { server.isRunning }
     }
 
     /// Cut, copy and paste in a text field work only if a menu has their shortcuts.
@@ -357,14 +467,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             config = try ServerConfig.load()
             endLeftoverServer(config)
+            if config.engine == .splash && config.model == nil {
+                alertFromTask("No model for Splash", "Add one with Edit Splash Settings and Models, "
+                              + "then choose it under Splash Model.")
+                refresh()
+                return
+            }
             address = config.address
             server = try startServer(config) { [weak self] process in
                 let (pid, status, failed) = (process.processIdentifier,
                                              process.terminationStatus, failed(process))
                 Task { @MainActor in self?.serverExited(pid, status, failed: failed) }
             }
+            show(nil) // "starting", until it answers
         } catch {
-            alert("Could not start llama", error.localizedDescription)
+            alert("Could not start \(config.engine.rawValue)", error.localizedDescription)
         }
         refresh()
     }
@@ -379,11 +496,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showSettings() {
         let saved = saved
+        engineItem.title = "Server: \(saved.engine.rawValue)"
+        fill(engineItem, Engine.allCases.map(\.rawValue), saved.engine.rawValue, #selector(chooseEngine))
+        let isSplash = saved.engine == .splash
+        splashModelItem.isHidden = !isSplash
+        splashModelItem.title = "Splash Model: \(saved.model ?? "none")"
+        fill(splashModelItem, saved.models, saved.model, #selector(chooseSplashModel))
+        settingsItem.title = isSplash ? "Edit Splash Settings and Models" : "Edit Server Settings"
+        presetsItem.isHidden = isSplash
         portItem.title = "Port: \(saved.port)…"
         keyItem.title = saved.apiKey == nil ? "API Key: none…" : "API Key: set…"
         networkItem.title = saved.isOnNetwork && saved.apiKey == nil
             ? "Allow Local Network Access (no API key!)" : "Allow Local Network Access"
         networkItem.state = saved.isOnNetwork ? .on : .off
+    }
+
+    /// Lists choices in an item's submenu, with a tick at the current one.
+    private func fill(_ parent: NSMenuItem, _ choices: [String], _ current: String?, _ action: Selector) {
+        parent.submenu?.items = choices.map { choice in
+            let menuItem = entry(choice, action)
+            menuItem.state = choice == current ? .on : .off
+            return menuItem
+        }
     }
 
     /// A menu line that is only there to be read.
@@ -401,20 +535,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
-        guard server?.isRunning == true, let url = config.modelsURL else {
+        guard let server, server.isRunning else {
             show(nil)
             return
         }
+        let config = config
         Task {
-            var list = await fetch(ModelList.self, url)
-            if list?.data.first?.status == nil, list?.data.isEmpty == false {
-                let props = url.deletingLastPathComponent().appendingPathComponent("props")
-                if await fetch(Props.self, props)?.is_sleeping == true {
-                    list?.data[0].status = .init(value: "sleeping")
-                }
-            }
+            let list = await models(of: config)
+            // Another server may have been started while we waited.
+            guard server === self.server else { return }
             show(list)
         }
+    }
+
+    /// The server's models and their states, or nil while it does not answer.
+    private func models(of config: ServerConfig) async -> ModelList? {
+        if config.engine == .splash {
+            guard let url = config.url("status"),
+                  let status = await fetch(SplashStatus.self, url) else { return nil }
+            return ModelList(data: [.init(id: config.model ?? "", status: .init(
+                value: status.weights.released ? "sleeping" : "loaded"))])
+        }
+        guard let url = config.url("models"), let props = config.url("props") else { return nil }
+        var list = await fetch(ModelList.self, url)
+        if list?.data.first?.status == nil, list?.data.isEmpty == false,
+           await fetch(Props.self, props)?.is_sleeping == true {
+            list?.data[0].status = .init(value: "sleeping")
+        }
+        return list
     }
 
     private func fetch<Reply: Decodable>(_ type: Reply.Type, _ url: URL) async -> Reply? {
@@ -431,15 +579,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func unloadModel(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String, let url = config.modelsURL else { return }
-        var unload = request(url.appendingPathComponent("unload"))
+        guard let id = sender.representedObject as? String else { return }
+        // Splash has one model, which it loads again at the next request.
+        let (path, body) = config.engine == .splash
+            ? ("v1/memory/release", [:]) : ("models/unload", ["model": id])
+        guard let url = config.url(path) else { return }
+        var unload = request(url)
         unload.httpMethod = "POST"
+        unload.timeoutInterval = 30 // Splash may write its cache first
         unload.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        unload.httpBody = try? JSONEncoder().encode(["model": id])
+        unload.httpBody = try? JSONEncoder().encode(body)
         Task {
             let reply = try? await URLSession.shared.data(for: unload)
             if (reply?.1 as? HTTPURLResponse)?.statusCode != 200 {
-                alertFromTask("Could not unload the model", "See Open Log for details.")
+                alertFromTask("Could not unload the model", "The server may be busy. Try again when it is idle, "
+                              + "or see Open Log.")
             }
             refresh()
         }
@@ -450,9 +604,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let running = server?.isRunning == true
         // The server may have gone while we waited for its reply.
         let list = running ? reply : nil
-        statusLine.title = !running ? "llama is stopped, quit and reopen to retry"
-            : list == nil ? "llama is starting…"
-            : "llama is running at \(address)"
+        let name = config.engine.rawValue
+        statusLine.title = !running ? "\(name) is stopped, quit and reopen to retry"
+            : list == nil ? "\(name) is starting…"
+            : "\(name) is running at \(address)"
 
         var lines = list?.lines ?? []
         if list != nil && lines.isEmpty { lines = [.init(text: "No model loaded")] }
@@ -475,11 +630,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Saves a setting and restarts the server so that it applies.
-    private func apply(_ key: String, _ value: String?, replacing other: String? = nil) {
+    private func apply(_ key: String, _ value: String?, replacing other: String? = nil,
+                       in file: URL? = nil) {
+        let file = file ?? saved.engine.configURL
         do {
             createConfigIfMissing()
-            if let other { try saveSetting(other, nil) }
-            try saveSetting(key, value)
+            if let other { try saveSetting(other, nil, in: file) }
+            try saveSetting(key, value, in: file)
         } catch {
             alert("Could not save the setting", error.localizedDescription)
             return
@@ -506,6 +663,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .trimmingCharacters(in: .whitespaces)
     }
 
+    /// Choosing the current one again starts it if it has stopped.
+    @objc private func chooseEngine(_ sender: NSMenuItem) {
+        if sender.state == .on && server?.isRunning == true { return }
+        apply("engine", sender.title.lowercased(), in: serverConfigURL)
+    }
+
+    @objc private func chooseSplashModel(_ sender: NSMenuItem) {
+        if sender.title == config.model && server?.isRunning == true { return }
+        apply("selected", sender.title)
+    }
+
     @objc private func editPort() {
         let current = saved.port
         guard let port = ask("Server port", "Restarting unloads the model.", current),
@@ -514,7 +682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alert("Not a port number", "Enter a number from 1 to 65535.")
             return
         }
-        // Restarting would end a llama-server that is already there.
+        // Restarting would end a server that is already there.
         guard listeners(on: String(number)).allSatisfy({ $0 == server?.processIdentifier }) else {
             alert("Port \(number) is in use", "Choose another one.")
             return
@@ -523,11 +691,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func editKey() {
-        let current = saved.environment["LLAMA_API_KEY"] ?? ""
+        let saved = saved
+        let variable = saved.engine.keyVariable
+        let current = saved.environment[variable] ?? ""
         guard let key = ask("API key", "Clients must send this key. Leave it empty for none. "
                             + "Restarting unloads the model.", current),
               key != current else { return }
-        apply("api-key", key.isEmpty ? nil : key, replacing: "env.LLAMA_API_KEY")
+        apply("api-key", key.isEmpty ? nil : key, replacing: "env.\(variable)")
     }
 
     @objc private func toggleNetwork() {
@@ -538,7 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
         // A server we stopped on purpose is no longer `server`.
         if failed && pid == server?.processIdentifier {
-            alertFromTask("llama-server exited with status \(status)", "See Open Log for details.")
+            alertFromTask("\(config.engine.rawValue) exited with status \(status)", "See Open Log for details.")
         }
     }
 
@@ -569,13 +739,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func editSettings() {
         createConfigIfMissing()
-        openInTextEditor(configURL)
+        openInTextEditor(saved.engine.configURL)
     }
 
     @objc private func editPresets() {
         openInTextEditor(saved.presetsURL)
     }
-    @objc private func openLog() { openInTextEditor(logURL) }
+    @objc private func openLog() { openInTextEditor(config.engine.logURL) }
 }
 
 func fail(_ message: String, code: Int32) -> Never {
@@ -599,7 +769,7 @@ if let command = CommandLine.arguments.dropFirst().first, command.hasPrefix("--"
 // Only one copy may run, or each would replace the other's server. The lock lasts as
 // long as this process, however it ends, and the server does not inherit it.
 createConfigIfMissing()
-let lock = open(configURL.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+let lock = open(serverConfigURL.path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
 if lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK {
     fail("LlamaLaunch is already running", code: 0)
 }

@@ -12,6 +12,7 @@ cat >"$tmp/fake.swift" <<'SWIFT'
 import Foundation
 print(ProcessInfo.processInfo.environment["FAKE_DIR"] ?? "unset")
 print(ProcessInfo.processInfo.environment["LLAMA_API_KEY"] ?? "unset")
+print(ProcessInfo.processInfo.environment["SPLASH_API_KEY"] ?? "unset")
 fflush(stdout)
 // Listens on --port, as a server left behind would.
 if let i = CommandLine.arguments.firstIndex(of: "--port"),
@@ -51,7 +52,7 @@ close_app() { kill "$app_pid"; wait "$app_pid" || true; app_pid=; }
 open_app
 first=$(servers)
 check "server starts with the app" "$(echo $first | wc -w | tr -d ' ')" 1
-check "environment variables" "$(cat "$tmp/server.log" | tr '\n' ' ')" "$HOME/d secret "
+check "environment variables" "$(cat "$tmp/server.log" | tr '\n' ' ')" "$HOME/d secret unset "
 "$bin" 2>/dev/null & second=$!
 sleep 3
 check "a second app quits" "$(kill -0 $second 2>/dev/null && echo running || echo quit)" quit
@@ -67,6 +68,23 @@ open_app
 check "leftover server is replaced" "$(servers | wc -w | tr -d ' ')" 1
 check "by a new one" "$([ "$(servers)" != "$first" ] && echo new)" new
 close_app
+
+# Splash: its own settings and port, and only the selected model's lines.
+printf 'engine = splash\nbinary = %s\nport = 47213\n' "$tmp/llama-fake" >"$tmp/server.ini"
+printf 'binary = %s\nport = 47214\napi-key = other\n%s\n[one]\nmodel = a/b:Q4\n[two/b:Q4 x]\nmodel-dir = ~/m.gguf\nlanguage-only\n' \
+  "$tmp/llama-fake" "selected = two/b:Q4 x" >"$tmp/splash.ini"
+check "selected Splash model" "$("$bin" --print-command | tr '\n' ' ')" \
+  "$tmp/llama-fake serve --port 47214 --model-dir $HOME/m.gguf --language-only --model splash/two-b-Q4-x "
+open_app
+check "only Splash runs" "$(servers | wc -w | tr -d ' ') $(pgrep -f "^$tmp/llama-fake serve" | wc -l | tr -d ' ')" "1 1"
+check "with its own key" "$(tr '\n' ' ' <"$tmp/server.log")" "unset unset other "
+close_app
+sed -i '' /selected/d "$tmp/splash.ini"
+check "first Splash model by default" "$("$bin" --print-command | grep -A1 -x -- --model | tail -1)" a/b:Q4
+sed -i '' /binary/d "$tmp/splash.ini"
+usage=$(IFS='
+'; PYTHONDONTWRITEBYTECODE=1 $("$bin" --print-command | sed '/^serve$/q') --help | head -1)
+check "Splash inside the app runs" "$(echo "$usage" | cut -c1-19)" "usage: splash serve"
 
 # The app shows an alert for this one, and must still quit while it is open.
 printf 'binary = /usr/bin/false\nport = 47213\n' >"$tmp/server.ini"
